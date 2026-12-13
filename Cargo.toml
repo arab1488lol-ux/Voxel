@@ -7,10 +7,6 @@ edition = "2021"
 path = "lib.rs"
 crate-type = ["lib", "cdylib"]
 
-[[example]]
-name = "desktop"
-path = "desktop.rs"
-
 [dependencies]
 wgpu = "30.0.2"
 winit = "0.30.13"
