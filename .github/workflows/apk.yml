@@ -12,7 +12,14 @@ jobs:
         with:
           ndk-version: r27c
       - run: cargo install cargo-apk2 --locked
+      - name: Make signing key
+        run: keytool -genkeypair -keystore "$GITHUB_WORKSPACE/release.keystore" -alias voxel -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Voxel"
       - run: cargo apk2 build --release
+        env:
+          CARGO_APK_RELEASE_KEYSTORE: ${{ github.workspace }}/release.keystore
+          CARGO_APK_RELEASE_KEYSTORE_PASSWORD: android
+          CARGO_APK2_RELEASE_KEYSTORE: ${{ github.workspace }}/release.keystore
+          CARGO_APK2_RELEASE_KEYSTORE_PASSWORD: android
       - uses: actions/upload-artifact@v4
         with:
           name: voxel-apk
