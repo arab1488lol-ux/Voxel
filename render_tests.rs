@@ -4,6 +4,7 @@
 // Set VOXEL_DUMP=/path/frame.rgba to also write the raw RGBA8 image.
 use crate::math::Camera;
 use crate::render::Renderer;
+use crate::ui::{self, Layout, UiRenderer, UiState};
 use crate::world::{World, WorldConfig};
 use std::time::Duration;
 
@@ -84,6 +85,9 @@ fn renders_the_world_into_an_image() {
     let ground = world.surface_height(8, 8).expect("ground under the camera") as f32;
     let camera = Camera { pos: [8.0, ground + 14.0, 8.0], yaw: 0.6, pitch: -0.35, fov_y: 1.15, near: 0.2, far: 400.0 };
     renderer.render(&device, &queue, &view, &camera, 3.0 * 16.0);
+    let layout = Layout::new(W, H);
+    let hud = UiRenderer::new(&device, format);
+    hud.render(&device, &queue, &view, (W, H), &ui::build(&layout, &UiState { flying: true, jump_down: true, ..Default::default() }));
 
     let s = renderer.stats;
     println!("chunks drawn {}/{}, triangles {}", s.chunks_drawn, s.chunks_total, s.triangles_drawn);
@@ -118,4 +122,18 @@ fn renders_the_world_into_an_image() {
     assert!(other > (W * H) as usize / 5, "world should cover a good part of the image");
     assert!(green_count > 100, "grass should be visible");
     assert!(sky_count > 0, "some sky should remain");
+
+    // HUD: the crosshair is white-ish at the screen center, the pressed jump button is brighter than the world around it
+    let at = |x: u32, y: u32| {
+        let i = ((y * W + x) * 4) as usize;
+        [px[i] as i32, px[i + 1] as i32, px[i + 2] as i32]
+    };
+    let center = at(W / 2, H / 2);
+    assert!(center.iter().all(|&c| c > 200), "crosshair pixel {center:?}");
+    let jump = layout.button_center(ui::Button::Jump);
+    let icon = at(jump[0] as u32, (jump[1] + layout.button_radius() * 0.1) as u32);
+    assert!(icon.iter().all(|&c| c > 190), "jump icon pixel {icon:?}");
+    let down = layout.button_center(ui::Button::Down); // only drawn while flying
+    let down_icon = at(down[0] as u32, (down[1] - layout.button_radius() * 0.1) as u32);
+    assert!(down_icon.iter().all(|&c| c > 190), "down icon pixel {down_icon:?}");
 }

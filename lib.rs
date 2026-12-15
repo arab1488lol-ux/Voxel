@@ -5,8 +5,10 @@ pub mod chunk;
 pub mod math;
 pub mod mesh;
 pub mod noise;
+pub mod player;
 pub mod render;
 pub mod terrain;
+pub mod ui;
 pub mod world;
 
 #[cfg(test)]

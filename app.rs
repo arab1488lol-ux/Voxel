@@ -1,8 +1,10 @@
-// Rust 2021, winit 0.30 + wgpu 30: window, surface and the frame loop. Shared by desktop and Android.
+// Rust 2021, winit 0.30 + wgpu 30: window, surface, input and the frame loop. Shared by desktop and Android.
 // Android destroys the window when the app goes to the background: `suspended` drops every GPU object,
-// `resumed` builds them again, and the world (CPU side) keeps streaming meshes that get re-uploaded.
-use crate::math::{forward, Camera};
+// `resumed` builds them again; the world and the player (CPU side) survive and meshes get re-uploaded.
+use crate::math::Camera;
+use crate::player::{Input, Player, Stepper};
 use crate::render::Renderer;
+use crate::ui::{self, Button, Layout, UiRenderer, UiState};
 use crate::world::{default_workers, World, WorldConfig};
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,12 +16,10 @@ use winit::window::{Window, WindowId};
 
 /// How far the camera sees, in chunks. Fog hides the edge of the loaded area.
 pub const VIEW_RADIUS_CHUNKS: i32 = 6;
-const CRUISE_SPEED: f32 = 14.0;
-const CRUISE_HEIGHT: f32 = 60.0;
-const HEIGHT_ABOVE_GROUND: f32 = 14.0;
-const HEIGHT_FOLLOW: f32 = 2.0;
 const LOOK_SENSITIVITY: f32 = 0.005;
 const UPLOADS_PER_FRAME: usize = 12;
+/// Column where the player appears once its chunks are loaded.
+const SPAWN_COLUMN: (i32, i32) = (8, 8);
 
 fn fatal(msg: &str) {
     log::error!("{msg}");
@@ -33,6 +33,7 @@ struct Gfx {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
+    ui: UiRenderer,
 }
 
 impl Gfx {
@@ -82,7 +83,8 @@ impl Gfx {
         };
         surface.configure(&device, &config);
         let renderer = Renderer::new(&device, format, (config.width, config.height));
-        Ok(Gfx { window, surface, device, queue, config, renderer })
+        let ui = UiRenderer::new(&device, format);
+        Ok(Gfx { window, surface, device, queue, config, renderer, ui })
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -94,20 +96,37 @@ impl Gfx {
         self.surface.configure(&self.device, &self.config);
         self.renderer.resize(&self.device, (width, height));
     }
+
+    fn layout(&self) -> Layout {
+        Layout::new(self.config.width, self.config.height)
+    }
 }
 
-struct Drag {
-    id: Option<u64>,
-    last: PhysicalPosition<f64>,
+#[derive(Clone, Copy, Debug)]
+enum Role {
+    /// Steering; `origin` is where the finger first touched.
+    Stick { origin: [f32; 2] },
+    Look,
+    Button(Button),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Touch {
+    id: u64,
+    role: Role,
+    pos: [f32; 2],
 }
 
 pub struct App {
     gfx: Option<Gfx>,
     world: World,
-    camera: Camera,
-    last_frame: Instant,
-    drag: Drag,
+    player: Option<Player>,
+    stepper: Stepper,
+    touches: Vec<Touch>,
+    fly_edge: bool,
     mouse_down: bool,
+    mouse_last: [f32; 2],
+    last_frame: Instant,
     fps_timer: Instant,
     fps_frames: u32,
 }
@@ -126,37 +145,111 @@ impl App {
         App {
             gfx: None,
             world,
-            camera: Camera { pos: [8.0, CRUISE_HEIGHT, 8.0], yaw: 0.6, pitch: -0.45, fov_y: 1.15, near: 0.2, far: 400.0 },
-            last_frame: Instant::now(),
-            drag: Drag { id: None, last: PhysicalPosition::new(0.0, 0.0) },
+            player: None,
+            stepper: Stepper::new(),
+            touches: Vec::new(),
+            fly_edge: false,
             mouse_down: false,
+            mouse_last: [0.0, 0.0],
+            last_frame: Instant::now(),
             fps_timer: Instant::now(),
             fps_frames: 0,
         }
     }
 
+    fn touch_down(&mut self, id: u64, pos: [f32; 2]) {
+        let Some(gfx) = self.gfx.as_ref() else { return };
+        let layout = gfx.layout();
+        let flying = self.player.map_or(false, |p| p.flying);
+        let role = if let Some(b) = layout.hit_button(pos, flying) {
+            if b == Button::Fly {
+                self.fly_edge = true;
+            }
+            Role::Button(b)
+        } else if layout.is_move_zone(pos) && !self.touches.iter().any(|t| matches!(t.role, Role::Stick { .. })) {
+            Role::Stick { origin: pos }
+        } else {
+            Role::Look
+        };
+        self.touches.retain(|t| t.id != id);
+        self.touches.push(Touch { id, role, pos });
+    }
+
+    fn touch_move(&mut self, id: u64, pos: [f32; 2]) {
+        let Some(t) = self.touches.iter_mut().find(|t| t.id == id) else { return };
+        let delta = [pos[0] - t.pos[0], pos[1] - t.pos[1]];
+        t.pos = pos;
+        if matches!(t.role, Role::Look) {
+            self.look_by_pixels(delta);
+        }
+    }
+
+    fn touch_up(&mut self, id: u64) {
+        self.touches.retain(|t| t.id != id);
+    }
+
+    fn look_by_pixels(&mut self, delta: [f32; 2]) {
+        if let Some(p) = self.player.as_mut() {
+            p.look_by(delta[0] * LOOK_SENSITIVITY, -delta[1] * LOOK_SENSITIVITY);
+        }
+    }
+
+    fn button_down(&self, b: Button) -> bool {
+        self.touches.iter().any(|t| matches!(t.role, Role::Button(x) if x == b))
+    }
+
+    fn ui_state(&self) -> UiState {
+        let stick = self.touches.iter().find_map(|t| match t.role {
+            Role::Stick { origin } => Some((origin, t.pos)),
+            _ => None,
+        });
+        UiState {
+            stick,
+            jump_down: self.button_down(Button::Jump),
+            fly_down: self.button_down(Button::Fly),
+            descend_down: self.button_down(Button::Down),
+            flying: self.player.map_or(false, |p| p.flying),
+        }
+    }
+
     fn frame(&mut self) {
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
+        let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
 
-        // cruise forward in the horizontal heading; touch or mouse drag only turns the view
-        let f = forward(self.camera.yaw, 0.0);
-        self.camera.pos[0] += f[0] * CRUISE_SPEED * dt;
-        self.camera.pos[2] += f[2] * CRUISE_SPEED * dt;
+        // stream the world around the player (or around the spawn column until the player exists)
+        let (px, pz) = self.player.map_or((SPAWN_COLUMN.0 as f32, SPAWN_COLUMN.1 as f32), |p| (p.pos[0], p.pos[2]));
+        self.world.update((px / 16.0).floor() as i32, (pz / 16.0).floor() as i32);
 
-        let cx = (self.camera.pos[0] / 16.0).floor() as i32;
-        let cz = (self.camera.pos[2] / 16.0).floor() as i32;
-        self.world.update(cx, cz);
-
-        // glide over the terrain: follow the surface height under the camera while its chunk is loaded
-        let ground = self.world.surface_height(self.camera.pos[0].floor() as i32, self.camera.pos[2].floor() as i32);
-        if let Some(h) = ground {
-            let target = h as f32 + HEIGHT_ABOVE_GROUND;
-            self.camera.pos[1] += (target - self.camera.pos[1]) * (dt * HEIGHT_FOLLOW).min(1.0);
+        if self.player.is_none() {
+            if let Some(h) = self.world.surface_height(SPAWN_COLUMN.0, SPAWN_COLUMN.1) {
+                let mut p = Player::new([SPAWN_COLUMN.0 as f32 + 0.5, h as f32 + 1.0, SPAWN_COLUMN.1 as f32 + 0.5]);
+                p.yaw = 0.6;
+                p.pitch = -0.2;
+                self.player = Some(p);
+                self.last_frame = Instant::now();
+            }
         }
 
+        let ui_state = self.ui_state();
         let Some(gfx) = self.gfx.as_mut() else { return };
+        let layout = gfx.layout();
+
+        if let Some(player) = self.player.as_mut() {
+            let [right, forward] = ui_state.stick.map_or([0.0, 0.0], |(o, p)| layout.stick_vector(o, p));
+            let mut input = Input {
+                move_right: right,
+                move_forward: forward,
+                jump: ui_state.jump_down,
+                descend: ui_state.descend_down,
+                toggle_fly: std::mem::take(&mut self.fly_edge),
+            };
+            for _ in 0..self.stepper.advance(dt) {
+                player.step(&self.world, &input);
+                input.toggle_fly = false; // one-shot
+            }
+        }
+
         gfx.renderer.sync_meshes(&gfx.device, &self.world, UPLOADS_PER_FRAME);
 
         let frame = match gfx.surface.get_current_texture() {
@@ -168,8 +261,15 @@ impl App {
             _ => return,
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let camera = match self.player {
+            Some(p) => Camera { pos: p.eye(), yaw: p.yaw, pitch: p.pitch, fov_y: 1.15, near: 0.1, far: 400.0 },
+            None => Camera { pos: [8.0, 40.0, 8.0], yaw: 0.6, pitch: -0.2, fov_y: 1.15, near: 0.1, far: 400.0 },
+        };
         let view_distance = (VIEW_RADIUS_CHUNKS as f32) * 16.0;
-        gfx.renderer.render(&gfx.device, &gfx.queue, &view, &self.camera, view_distance);
+        gfx.renderer.render(&gfx.device, &gfx.queue, &view, &camera, view_distance);
+        let hud = ui::build(&layout, &ui_state);
+        gfx.ui.render(&gfx.device, &gfx.queue, &view, (gfx.config.width, gfx.config.height), &hud);
         gfx.window.pre_present_notify();
         gfx.queue.present(frame);
 
@@ -187,13 +287,6 @@ impl App {
             self.fps_timer = Instant::now();
             self.fps_frames = 0;
         }
-    }
-
-    fn drag_to(&mut self, pos: PhysicalPosition<f64>) {
-        let dx = (pos.x - self.drag.last.x) as f32;
-        let dy = (pos.y - self.drag.last.y) as f32;
-        self.drag.last = pos;
-        self.camera.look_by(dx * LOOK_SENSITIVITY, -dy * LOOK_SENSITIVITY);
     }
 }
 
@@ -220,6 +313,7 @@ impl ApplicationHandler for App {
             Ok(gfx) => {
                 gfx.window.request_redraw();
                 self.gfx = Some(gfx);
+                self.touches.clear();
                 self.last_frame = Instant::now();
             }
             Err(e) => {
@@ -231,9 +325,11 @@ impl ApplicationHandler for App {
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.gfx = None;
+        self.touches.clear();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let to_point = |p: PhysicalPosition<f64>| [p.x as f32, p.y as f32];
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -248,31 +344,19 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Touch(t) => match t.phase {
-                TouchPhase::Started => {
-                    if self.drag.id.is_none() {
-                        self.drag = Drag { id: Some(t.id), last: t.location };
-                    }
-                }
-                TouchPhase::Moved => {
-                    if self.drag.id == Some(t.id) {
-                        self.drag_to(t.location);
-                    }
-                }
-                TouchPhase::Ended | TouchPhase::Cancelled => {
-                    if self.drag.id == Some(t.id) {
-                        self.drag.id = None;
-                    }
-                }
+                TouchPhase::Started => self.touch_down(t.id, to_point(t.location)),
+                TouchPhase::Moved => self.touch_move(t.id, to_point(t.location)),
+                TouchPhase::Ended | TouchPhase::Cancelled => self.touch_up(t.id),
             },
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 self.mouse_down = state == ElementState::Pressed;
             }
             WindowEvent::CursorMoved { position, .. } => {
+                let p = to_point(position);
                 if self.mouse_down {
-                    self.drag_to(position);
-                } else {
-                    self.drag.last = position;
+                    self.look_by_pixels([p[0] - self.mouse_last[0], p[1] - self.mouse_last[1]]);
                 }
+                self.mouse_last = p;
             }
             _ => {}
         }

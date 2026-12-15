@@ -172,3 +172,46 @@ fn surface_height_finds_the_top_block_and_none_when_unloaded() {
     assert!(!w.get_block(5, h + 1, 7).unwrap().is_solid());
     assert_eq!(w.surface_height(100_000, 0), None);
 }
+
+#[test]
+fn player_lands_and_walks_on_the_streamed_terrain() {
+    use crate::player::{Input, Player, STEP};
+    let mut w = World::new(cfg(1));
+    assert!(w.run_until_settled(0, 0, LIMIT));
+    let h = w.surface_height(8, 8).expect("ground at the spawn column") as f32;
+
+    // dropped from the sky it ends up standing exactly on the surface block
+    let mut p = Player::new([8.5, h + 20.0, 8.5]);
+    for _ in 0..300 {
+        p.step(&w, &Input::default());
+    }
+    assert!(p.on_ground, "player did not land");
+    assert!((p.pos[1] - (h + 1.0)).abs() < 0.02, "y = {}, surface = {h}", p.pos[1]);
+
+    // walking for a while over real terrain never ends up inside a block and never falls through
+    p.yaw = 0.7;
+    for i in 0..600 {
+        let jump = i % 40 == 0; // hop over small steps
+        p.step(&w, &Input { move_forward: 1.0, jump, ..Default::default() });
+        assert!(p.pos[1] > 0.0 && p.pos.iter().all(|v| v.is_finite()));
+    }
+    let ground = w.surface_height(p.pos[0].floor() as i32, p.pos[2].floor() as i32).expect("loaded") as f32;
+    assert!(p.pos[1] >= ground + 1.0 - 0.02, "inside the terrain: y = {}, ground = {ground}", p.pos[1]);
+    assert!(((p.pos[0] - 8.5).powi(2) + (p.pos[2] - 8.5).powi(2)).sqrt() > 5.0, "player barely moved");
+    let _ = STEP;
+}
+
+#[test]
+fn unloaded_chunks_hold_the_player_in_place() {
+    use crate::player::{Input, Player};
+    let w = World::new(cfg(1)); // nothing loaded yet: no update() call
+    let mut p = Player::new([8.5, 30.0, 8.5]);
+    p.pos[1] = 120.0; // above the world top (y_max = 3 -> 64): free fall is allowed
+    p.step(&w, &Input::default());
+    assert!(p.pos[1] < 120.0);
+    let mut q = Player::new([8.5, 30.0, 8.5]); // inside the unloaded world range: counts as solid, so it cannot move
+    for _ in 0..30 {
+        q.step(&w, &Input::default());
+    }
+    assert_eq!(q.pos[1], 30.0);
+}
